@@ -1,0 +1,473 @@
+--=====================================================================
+--  RivalsDickHalo.lua   v1.2
+--  Dick 形光環 ESP（Roblox / Drawing API）
+--  v1.1：錨點從頭頂改到襠部（胯線），面板可微調上下位置
+--  v1.2：新增「甩動」——以襠部為轉軸左右甩，幅度 / 速度可調，每人相位不同
+--  Insert = 開關面板      Delete = 全部卸載
+--  用法：貼進執行器控制台 Execute，或丟進 Delta 的 autoexec
+--=====================================================================
+
+-- 重複執行時先把舊的收掉，避免疊一堆繪製物件
+if getgenv and getgenv().RivalsDickHalo then
+    pcall(function() getgenv().RivalsDickHalo.Unload() end)
+end
+
+if not Drawing then
+    return warn("[DickHalo] 這個執行器沒有 Drawing API，換 Wave / Delta / Solara 這類再跑。")
+end
+
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS        = game:GetService("UserInputService")
+local LP         = Players.LocalPlayer
+
+--=====================================================================
+--  設定
+--=====================================================================
+local Config = {
+    Enabled   = true,                      -- 總開關
+    Balls     = true,                      -- 畫蛋蛋
+    TeamCheck = true,                      -- 過濾隊友
+    SkipSelf  = true,                      -- 不畫自己
+    Rainbow   = false,                     -- 彩虹色
+    Size      = 30,                        -- 基準大小（像素 @60 studs）
+    Thickness = 1.6,                       -- 線寬
+    Color     = Color3.fromRGB(255, 110, 190),
+    Trans     = 0.15,                      -- 透明度（0 最實、1 全透明）
+    Scale     = true,                      -- 依距離縮放
+    AnchorOffset = 0,                      -- 錨點微調（studs，正數往上、負數往下）
+
+    Swing      = true,                     -- 甩動開關（以襠部為轉軸左右擺）
+    SwingAmp   = 14,                       -- 甩動幅度（度，0~45）
+    SwingSpeed = 1.6,                      -- 甩動速度（Hz，每秒來回幾趟）
+    SwingSync  = false,                    -- false = 每人相位不同（自然）；true = 全場同步甩
+}
+
+--=====================================================================
+--  光環繪製物件
+--=====================================================================
+local Obj = {}
+
+local function mkLine()
+    local l = Drawing.new("Line")
+    l.Visible = false
+    l.Thickness = Config.Thickness
+    l.Transparency = Config.Trans
+    return l
+end
+
+local function mkCircle()
+    local c = Drawing.new("Circle")
+    c.Visible = false
+    c.Filled = false
+    c.NumSides = 24
+    c.Thickness = Config.Thickness
+    c.Transparency = Config.Trans
+    return c
+end
+
+local function getObj(p)
+    local o = Obj[p]
+    if not o then
+        o = {
+            L   = mkLine(),   -- 柄 左
+            R   = mkLine(),   -- 柄 右
+            Tip = mkCircle(), -- 頭
+            BL  = mkCircle(), -- 蛋 左
+            BR  = mkCircle(), -- 蛋 右
+        }
+        Obj[p] = o
+    end
+    return o
+end
+
+local function hideObj(o)
+    o.L.Visible = false
+    o.R.Visible = false
+    o.Tip.Visible = false
+    o.BL.Visible = false
+    o.BR.Visible = false
+end
+
+local function killObj(o)
+    for _, d in pairs(o) do
+        pcall(function()
+            d.Visible = false
+            d:Remove()
+        end)
+    end
+end
+
+--=====================================================================
+--  襠部錨點
+--=====================================================================
+-- R15 / R6 / 自訂骨架都盡量抓胯下位置，抓不到就退回 RootPart 往下壓
+local function getCrotch(char, hum)
+    if not char then return nil end
+
+    local lu = char:FindFirstChild("LeftUpperLeg")
+    local ru = char:FindFirstChild("RightUpperLeg")
+    if lu and ru then
+        local p = (lu.Position + ru.Position) * 0.5
+        return Vector3.new(p.X, p.Y + lu.Size.Y * 0.5, p.Z)   -- 大腿頂端＝胯線
+    end
+
+    local ll = char:FindFirstChild("Left Leg") or char:FindFirstChild("LeftLeg")
+    local rl = char:FindFirstChild("Right Leg") or char:FindFirstChild("RightLeg")
+    if ll and rl then
+        local p = (ll.Position + rl.Position) * 0.5
+        return Vector3.new(p.X, p.Y + ll.Size.Y * 0.5, p.Z)
+    end
+
+    local lt = char:FindFirstChild("LowerTorso")
+    if lt then
+        return Vector3.new(lt.Position.X, lt.Position.Y - lt.Size.Y * 0.5, lt.Position.Z)
+    end
+
+    local root = hum and hum.RootPart or char:FindFirstChild("HumanoidRootPart")
+    if root then
+        return root.Position - Vector3.new(0, 1.2, 0)
+    end
+    return nil
+end
+
+--=====================================================================
+--  每幀更新光環
+--=====================================================================
+-- 以 (cx, cy) 為轉軸旋轉一個點（螢幕座標）
+local function rotPt(cx, cy, x, y, ca, sa)
+    local dx, dy = x - cx, y - cy
+    return cx + dx * ca - dy * sa, cy + dx * sa + dy * ca
+end
+
+local function drawHalos()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local now = tick()
+
+    for p, o in pairs(Obj) do
+        local alive = true
+        if not p.Parent then
+            killObj(o)
+            Obj[p] = nil
+            alive = false
+        end
+
+        if alive then
+            local char = p.Character
+            local hum  = char and char:FindFirstChildOfClass("Humanoid")
+            local crotch = char and getCrotch(char, hum)
+
+            local show = Config.Enabled and crotch ~= nil
+            if show and hum and hum.Health <= 0 then show = false end
+            if show and Config.SkipSelf and p == LP then show = false end
+            if show and Config.TeamCheck and LP.Team ~= nil and p.Team == LP.Team then show = false end
+
+            if not show then
+                hideObj(o)
+            else
+                -- 錨點放在襠部（胯線）
+                local anchor = crotch + Vector3.new(0, Config.AnchorOffset, 0)
+                local sp, onScreen = cam:WorldToViewportPoint(anchor)
+
+                if not onScreen or sp.Z <= 0 then
+                    hideObj(o)
+                else
+                    local depth = (cam.CFrame.Position - anchor).Magnitude
+                    local k = Config.Scale and math.clamp(60 / math.max(depth, 1), 0.45, 2.0) or 1
+                    local s = Config.Size * k
+                    local w = s * 0.34      -- 柄寬
+                    local h = s * 0.80      -- 柄長
+                    local cx, cy = sp.X, sp.Y
+
+                    local col = Config.Rainbow
+                        and Color3.fromHSV((now * 0.35) % 1, 0.85, 1)
+                        or Config.Color
+
+                    -- 甩動：以襠部 (cx, cy) 為轉軸，整體擺動
+                    local ca, sa = 1, 0
+                    if Config.Swing and Config.SwingAmp > 0 then
+                        local ph  = Config.SwingSync and 0 or (p.UserId % 360) * 0.0174533
+                        local t   = now * Config.SwingSpeed * 6.2831853
+                        local deg = math.sin(t + ph) * Config.SwingAmp
+                                 + math.sin(t * 2.13 + ph * 1.7) * Config.SwingAmp * 0.18
+                        local a = math.rad(deg)
+                        ca, sa = math.cos(a), math.sin(a)
+                    end
+
+                    -- 柄（兩條平行線）
+                    local lx, ly   = rotPt(cx, cy, cx - w / 2, cy, ca, sa)
+                    local ltx, lty = rotPt(cx, cy, cx - w / 2, cy - h, ca, sa)
+                    local rx, ry   = rotPt(cx, cy, cx + w / 2, cy, ca, sa)
+                    local rtx, rty = rotPt(cx, cy, cx + w / 2, cy - h, ca, sa)
+
+                    o.L.From = Vector2.new(lx, ly)
+                    o.L.To   = Vector2.new(ltx, lty)
+                    o.R.From = Vector2.new(rx, ry)
+                    o.R.To   = Vector2.new(rtx, rty)
+
+                    -- 頭（圓）
+                    local tx, ty = rotPt(cx, cy, cx, cy - h, ca, sa)
+                    o.Tip.Position = Vector2.new(tx, ty)
+                    o.Tip.Radius   = w * 0.62
+
+                    -- 蛋蛋（兩顆圓，跟著一起轉）
+                    local bx, by   = rotPt(cx, cy, cx - w * 0.58, cy + w * 0.42, ca, sa)
+                    local bx2, by2 = rotPt(cx, cy, cx + w * 0.58, cy + w * 0.42, ca, sa)
+                    o.BL.Position = Vector2.new(bx, by)
+                    o.BL.Radius   = w * 0.46
+                    o.BR.Position = Vector2.new(bx2, by2)
+                    o.BR.Radius   = w * 0.46
+
+                    for _, d in pairs(o) do
+                        d.Color = col
+                        d.Thickness = Config.Thickness
+                        d.Transparency = Config.Trans
+                    end
+
+                    o.L.Visible   = true
+                    o.R.Visible   = true
+                    o.Tip.Visible = true
+                    o.BL.Visible  = Config.Balls
+                    o.BR.Visible  = Config.Balls
+                end
+            end
+        end
+    end
+end
+
+--=====================================================================
+--  面板（可拖動）
+--=====================================================================
+local ui = {
+    On = true, x = 110, y = 110,
+    w = 210, titleH = 26, rowH = 22, pad = 8,
+    dragging = false, dx = 0, dy = 0,
+}
+
+local Rows = {
+    { t = "toggle", k = "Enabled",   label = "啟用光環" },
+    { t = "toggle", k = "Balls",     label = "顯示蛋蛋" },
+    { t = "toggle", k = "TeamCheck", label = "過濾隊友" },
+    { t = "toggle", k = "SkipSelf",  label = "隱藏自己" },
+    { t = "toggle", k = "Rainbow",   label = "彩虹色" },
+    { t = "toggle", k = "Swing",     label = "甩動" },
+    { t = "toggle", k = "SwingSync", label = "全場同步甩" },
+    { t = "button", label = "幅度 +", act = function() Config.SwingAmp = math.clamp(Config.SwingAmp + 3, 0, 45) end },
+    { t = "button", label = "幅度 -", act = function() Config.SwingAmp = math.clamp(Config.SwingAmp - 3, 0, 45) end },
+    { t = "button", label = "甩速 +", act = function() Config.SwingSpeed = math.clamp(Config.SwingSpeed + 0.3, 0.2, 6) end },
+    { t = "button", label = "甩速 -", act = function() Config.SwingSpeed = math.clamp(Config.SwingSpeed - 0.3, 0.2, 6) end },
+    { t = "button", label = "大小 +", act = function() Config.Size = math.clamp(Config.Size + 4, 10, 90) end },
+    { t = "button", label = "大小 -", act = function() Config.Size = math.clamp(Config.Size - 4, 10, 90) end },
+    { t = "button", label = "粗細 +", act = function() Config.Thickness = math.clamp(Config.Thickness + 0.4, 0.6, 6) end },
+    { t = "button", label = "粗細 -", act = function() Config.Thickness = math.clamp(Config.Thickness - 0.4, 0.6, 6) end },
+    { t = "button", label = "位置 ↑", act = function() Config.AnchorOffset = math.clamp(Config.AnchorOffset + 0.1, -1.0, 1.5) end },
+    { t = "button", label = "位置 ↓", act = function() Config.AnchorOffset = math.clamp(Config.AnchorOffset - 0.1, -1.0, 1.5) end },
+}
+
+local function mkSquare(pos, size, color, filled, thick, trans)
+    local s = Drawing.new("Square")
+    s.Position = pos
+    s.Size = size
+    s.Color = color
+    s.Filled = filled
+    s.Thickness = thick or 1
+    s.Transparency = trans or 0
+    s.Visible = false
+    return s
+end
+
+local function mkText(pos, text, size, color)
+    local t = Drawing.new("Text")
+    t.Position = pos
+    t.Text = text
+    t.Size = size
+    t.Color = color
+    t.Center = false
+    t.Outline = true
+    t.OutlineColor = Color3.new(0, 0, 0)
+    t.Font = 2
+    t.Transparency = 0
+    t.Visible = false
+    return t
+end
+
+local UIo = {
+    bg     = mkSquare(Vector2.new(0, 0), Vector2.new(10, 10), Color3.fromRGB(18, 18, 22), true, 1, 0.12),
+    border = mkSquare(Vector2.new(0, 0), Vector2.new(10, 10), Color3.fromRGB(255, 110, 190), false, 1, 0.35),
+    bar    = mkSquare(Vector2.new(0, 0), Vector2.new(10, 10), Color3.fromRGB(255, 110, 190), true, 1, 0.55),
+    title  = mkText(Vector2.new(0, 0), "DICK HALO   v1.2", 13, Color3.new(1, 1, 1)),
+    status = mkText(Vector2.new(0, 0), "", 12, Color3.fromRGB(200, 200, 210)),
+    status2 = mkText(Vector2.new(0, 0), "", 12, Color3.fromRGB(200, 200, 210)),
+}
+
+for _, r in ipairs(Rows) do
+    r.box = mkSquare(Vector2.new(0, 0), Vector2.new(12, 12), Color3.fromRGB(90, 90, 100), true, 1, 0.1)
+    r.txt = mkText(Vector2.new(0, 0), r.label, 13, Color3.new(1, 1, 1))
+end
+
+local function drawUI()
+    local v = ui.On
+    UIo.bg.Visible     = v
+    UIo.border.Visible = v
+    UIo.bar.Visible    = v
+    UIo.title.Visible  = v
+    UIo.status.Visible = v
+    UIo.status2.Visible = v
+
+    if not v then
+        for _, r in ipairs(Rows) do
+            r.box.Visible = false
+            r.txt.Visible = false
+        end
+        return
+    end
+
+    local H = ui.titleH + ui.pad * 2 + #Rows * ui.rowH + 36
+
+    UIo.bg.Position     = Vector2.new(ui.x, ui.y)
+    UIo.bg.Size         = Vector2.new(ui.w, H)
+    UIo.border.Position = Vector2.new(ui.x, ui.y)
+    UIo.border.Size     = Vector2.new(ui.w, H)
+    UIo.bar.Position    = Vector2.new(ui.x, ui.y)
+    UIo.bar.Size        = Vector2.new(ui.w, ui.titleH)
+    UIo.title.Position  = Vector2.new(ui.x + 10, ui.y + 6)
+
+    for i, r in ipairs(Rows) do
+        local ry = ui.y + ui.titleH + ui.pad + (i - 1) * ui.rowH
+
+        if r.t == "toggle" then
+            local on = Config[r.k]
+            r.box.Position   = Vector2.new(ui.x + 10, ry + 4)
+            r.box.Size       = Vector2.new(12, 12)
+            r.box.Color      = on and Color3.fromRGB(120, 235, 140) or Color3.fromRGB(80, 80, 92)
+            r.box.Filled     = true
+            r.box.Visible    = true
+
+            r.txt.Position   = Vector2.new(ui.x + 30, ry + 2)
+            r.txt.Text       = r.label
+            r.txt.Color      = on and Color3.new(1, 1, 1) or Color3.fromRGB(150, 150, 162)
+            r.txt.Visible    = true
+        else
+            r.box.Position   = Vector2.new(ui.x + 8, ry + 1)
+            r.box.Size       = Vector2.new(ui.w - 16, ui.rowH - 3)
+            r.box.Color      = Color3.fromRGB(58, 58, 70)
+            r.box.Filled     = true
+            r.box.Visible    = true
+
+            r.txt.Position   = Vector2.new(ui.x + 16, ry + 2)
+            r.txt.Text       = r.label
+            r.txt.Color      = Color3.new(1, 1, 1)
+            r.txt.Visible    = true
+        end
+    end
+
+    local sy = ui.y + ui.titleH + ui.pad + #Rows * ui.rowH
+    UIo.status.Position  = Vector2.new(ui.x + 10, sy + 2)
+    UIo.status.Text      = string.format("大小 %d    粗細 %.1f    位置 %.1f", Config.Size, Config.Thickness, Config.AnchorOffset)
+    UIo.status2.Position = Vector2.new(ui.x + 10, sy + 18)
+    UIo.status2.Text     = string.format("甩動 %s   幅度 %d°   甩速 %.1fHz",
+        Config.Swing and "開" or "關", Config.SwingAmp, Config.SwingSpeed)
+end
+
+--=====================================================================
+--  滑鼠 / 鍵盤
+--=====================================================================
+local function inRect(p, x, y, w, h)
+    return p.X >= x and p.X <= x + w and p.Y >= y and p.Y <= y + h
+end
+
+local Conns = {}
+
+Conns[#Conns + 1] = UIS.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+
+    if input.KeyCode == Enum.KeyCode.Insert then
+        ui.On = not ui.On
+        return
+    end
+
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and ui.On then
+        local mp = UIS:GetMouseLocation()
+
+        -- 標題列 → 開始拖
+        if inRect(mp, ui.x, ui.y, ui.w, ui.titleH) then
+            ui.dragging = true
+            ui.dx = mp.X - ui.x
+            ui.dy = mp.Y - ui.y
+            return
+        end
+
+        -- 點行
+        for i, r in ipairs(Rows) do
+            local ry = ui.y + ui.titleH + ui.pad + (i - 1) * ui.rowH
+            if inRect(mp, ui.x, ry, ui.w, ui.rowH) then
+                if r.t == "toggle" then
+                    Config[r.k] = not Config[r.k]
+                elseif r.act then
+                    r.act()
+                end
+                return
+            end
+        end
+    end
+end)
+
+Conns[#Conns + 1] = UIS.InputChanged:Connect(function(input)
+    if ui.dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local mp = UIS:GetMouseLocation()
+        ui.x = mp.X - ui.dx
+        ui.y = mp.Y - ui.dy
+    end
+end)
+
+Conns[#Conns + 1] = UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        ui.dragging = false
+    end
+end)
+
+--=====================================================================
+--  卸載
+--=====================================================================
+local function Unload()
+    for _, c in ipairs(Conns) do
+        pcall(function() c:Disconnect() end)
+    end
+
+    for p, o in pairs(Obj) do
+        killObj(o)
+        Obj[p] = nil
+    end
+
+    for _, d in pairs(UIo) do
+        pcall(function() d:Remove() end)
+    end
+    for _, r in ipairs(Rows) do
+        pcall(function() r.box:Remove() end)
+        pcall(function() r.txt:Remove() end)
+    end
+
+    if getgenv then getgenv().RivalsDickHalo = nil end
+end
+
+Conns[#Conns + 1] = UIS.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == Enum.KeyCode.Delete then
+        Unload()
+    end
+end)
+
+--=====================================================================
+--  主循環
+--=====================================================================
+Conns[#Conns + 1] = RunService.RenderStepped:Connect(function()
+    drawHalos()
+    drawUI()
+end)
+
+if getgenv then
+    getgenv().RivalsDickHalo = { Unload = Unload, Config = Config }
+end
+
+print("[DickHalo] v1.2 載入完成 — Insert 開關面板 / Delete 卸載 / 面板可開關甩動")
